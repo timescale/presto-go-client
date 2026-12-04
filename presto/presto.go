@@ -1026,9 +1026,95 @@ func (qr *driverRows) Columns() []string {
 func (qr *driverRows) ColumnTypeDatabaseTypeName(index int) string {
 	typeName := qr.coltype[index].parsedType[0]
 	if typeName == "map" || typeName == "array" || typeName == "row" {
-		typeName = qr.coltype[index].typeName
+		return formatTypeName(qr.coltype[index].typeName)
 	}
 	return strings.ToUpper(typeName)
+}
+
+// multiWordTypes are the types whose names contain spaces, which therefore
+// can't be told apart from a ROW field name followed by a type by the space
+// alone.
+var multiWordTypes = map[string]bool{
+	"time with time zone":      true,
+	"timestamp with time zone": true,
+	"interval year to month":   true,
+	"interval day to second":   true,
+}
+
+// formatTypeName uppercases a type name, including the names of any nested
+// types, but not the names of ROW fields, which are identifiers (e.g.
+// row("MyField" integer,y varchar) becomes ROW("MyField" INTEGER,y VARCHAR)).
+func formatTypeName(typeName string) string {
+	open := strings.IndexByte(typeName, '(')
+	if open < 0 || !strings.HasSuffix(typeName, ")") {
+		return strings.ToUpper(typeName)
+	}
+	base := typeName[:open]
+	isRow := strings.EqualFold(base, "row")
+	params := splitTypeParams(typeName[open+1 : len(typeName)-1])
+	for i, param := range params {
+		if isRow {
+			if field, fieldType, ok := cutFieldName(param); ok {
+				params[i] = field + " " + formatTypeName(fieldType)
+				continue
+			}
+		}
+		params[i] = formatTypeName(param)
+	}
+	return strings.ToUpper(base) + "(" + strings.Join(params, ",") + ")"
+}
+
+// splitTypeParams splits a type's parameters at the commas that aren't nested
+// in parentheses or quoted.
+func splitTypeParams(params string) []string {
+	var parts []string
+	depth, start, quoted := 0, 0, false
+	for i := 0; i < len(params); i++ {
+		switch c := params[i]; {
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+		case c == ',' && depth == 0:
+			parts = append(parts, params[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, params[start:])
+}
+
+// cutFieldName splits a ROW field into its name and type, if it has a name.
+// Quoted names are kept quoted, and can contain escaped ("") quotes.
+func cutFieldName(field string) (name, fieldType string, ok bool) {
+	field = strings.TrimSpace(field)
+	if strings.HasPrefix(field, "\"") {
+		for i := 1; i < len(field); i++ {
+			if field[i] != '"' {
+				continue
+			}
+			if i+1 < len(field) && field[i+1] == '"' {
+				i++
+				continue
+			}
+			return field[:i+1], strings.TrimSpace(field[i+1:]), true
+		}
+		return "", "", false
+	}
+	space := strings.IndexByte(field, ' ')
+	if space < 0 {
+		return "", "", false
+	}
+	baseType := field
+	if open := strings.IndexByte(baseType, '('); open >= 0 {
+		baseType = baseType[:open]
+	}
+	if multiWordTypes[strings.ToLower(baseType)] {
+		return "", "", false
+	}
+	return field[:space], strings.TrimSpace(field[space+1:]), true
 }
 
 func (qr *driverRows) ColumnTypeScanType(index int) reflect.Type {

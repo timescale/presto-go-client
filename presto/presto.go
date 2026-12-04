@@ -614,7 +614,10 @@ func (st *driverStmt) Close() error {
 	}()
 	for range st.queryResponses {
 	}
-	for range st.httpResponses {
+	for resp := range st.httpResponses {
+		// Close the bodies of responses that won't be read, so that their
+		// connections aren't leaked.
+		resp.Body.Close()
 	}
 	close(st.nextURIs)
 	close(st.errors)
@@ -859,8 +862,8 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 				}
 				resp, err := st.conn.roundTrip(ctx, req)
 				if err != nil {
-					if ctx.Err() == context.Canceled {
-						st.errors <- context.Canceled
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						st.errors <- ctxErr
 						return
 					}
 					st.errors <- err
@@ -869,6 +872,7 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 				select {
 				case st.httpResponses <- resp:
 				case <-st.doneCh:
+					resp.Body.Close()
 					return
 				}
 			case <-st.doneCh:
@@ -890,6 +894,7 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 				d.UseNumber()
 				err = d.Decode(&qresp)
 				if err != nil {
+					resp.Body.Close()
 					st.errors <- fmt.Errorf("presto: %w", err)
 					return
 				}
@@ -1184,7 +1189,7 @@ func (qr *driverRows) fetch() error {
 				// Channel was closed, which means the statement
 				// or rows were closed.
 				err = io.EOF
-			} else if err == context.Canceled {
+			} else if err == context.Canceled || err == context.DeadlineExceeded {
 				qr.Close()
 			}
 			qr.err = err
@@ -1403,12 +1408,18 @@ func (c *typeConverter) ConvertValue(v interface{}) (driver.Value, error) {
 		}
 		return vv.Float64, err
 	case "map":
+		if v == nil {
+			return nil, nil
+		}
 		vv, err := scanMap(v)
 		if err != nil {
 			return nil, err
 		}
 		return vv, nil
 	case "array", "row":
+		if v == nil {
+			return nil, nil
+		}
 		vv, err := scanSlice(v)
 		if err != nil {
 			return nil, err

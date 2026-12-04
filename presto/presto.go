@@ -1438,29 +1438,28 @@ func getNestedTypes(types []string, signature typeSignature) []string {
 	return types
 }
 
+// getScanType returns a pointer to the Go type that matches the Presto type,
+// so that NULL values can be scanned. Types that aren't listed (e.g. sketches
+// like HyperLogLog, and geospatial types) are converted to strings.
 func getScanType(typeNames []string) (reflect.Type, error) {
-	var v interface{}
 	switch typeNames[0] {
 	case "boolean":
-		v = sql.NullBool{}
-	case "json", "char", "varchar", "varbinary",
-		"date", "time", "time with time zone", "timestamp", "timestamp with time zone",
-		"interval year to month", "interval day to second",
-		"decimal", "ipprefix", "ipaddress", "uuid", "unknown",
-		"map", "array", "row":
-		v = sql.NullString{}
-	case "tinyint", "smallint":
-		v = sql.NullInt32{}
+		return reflect.TypeOf((*bool)(nil)), nil
+	case "tinyint":
+		return reflect.TypeOf((*int8)(nil)), nil
+	case "smallint":
+		return reflect.TypeOf((*int16)(nil)), nil
 	case "integer":
-		v = sql.NullInt32{}
+		return reflect.TypeOf((*int32)(nil)), nil
 	case "bigint":
-		v = sql.NullInt64{}
-	case "real", "double":
-		v = sql.NullFloat64{}
+		return reflect.TypeOf((*int64)(nil)), nil
+	case "real":
+		return reflect.TypeOf((*float32)(nil)), nil
+	case "double":
+		return reflect.TypeOf((*float64)(nil)), nil
 	default:
-		return reflect.TypeOf(new(interface{})).Elem(), nil
+		return reflect.TypeOf((*string)(nil)), nil
 	}
-	return reflect.TypeOf(v), nil
 }
 
 // ConvertValue implements the driver.ValueConverter interface.
@@ -1512,7 +1511,25 @@ func (c *typeConverter) ConvertValue(v interface{}) (driver.Value, error) {
 		}
 		return vv, nil
 	default:
-		return v, nil
+		return scanOther(v)
+	}
+}
+
+// scanOther converts values of other types to strings, which Presto sends
+// most of them as. Others (e.g. BingTile, which Presto sends as an object) are
+// converted to JSON, since they aren't valid driver.Value types.
+func scanOther(v interface{}) (driver.Value, error) {
+	switch vv := v.(type) {
+	case nil:
+		return nil, nil
+	case string:
+		return vv, nil
+	default:
+		b, err := json.Marshal(vv)
+		if err != nil {
+			return nil, fmt.Errorf("cannot convert %v (%T) to JSON: %w", v, v, err)
+		}
+		return string(b), nil
 	}
 }
 

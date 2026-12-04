@@ -614,7 +614,10 @@ func (st *driverStmt) Close() error {
 	}()
 	for range st.queryResponses {
 	}
-	for range st.httpResponses {
+	for resp := range st.httpResponses {
+		// Close the bodies of responses that won't be read, so that their
+		// connections aren't leaked.
+		resp.Body.Close()
 	}
 	close(st.nextURIs)
 	close(st.errors)
@@ -859,8 +862,8 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 				}
 				resp, err := st.conn.roundTrip(ctx, req)
 				if err != nil {
-					if ctx.Err() == context.Canceled {
-						st.errors <- context.Canceled
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						st.errors <- ctxErr
 						return
 					}
 					st.errors <- err
@@ -869,6 +872,7 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 				select {
 				case st.httpResponses <- resp:
 				case <-st.doneCh:
+					resp.Body.Close()
 					return
 				}
 			case <-st.doneCh:
@@ -890,6 +894,7 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 				d.UseNumber()
 				err = d.Decode(&qresp)
 				if err != nil {
+					resp.Body.Close()
 					st.errors <- fmt.Errorf("presto: %w", err)
 					return
 				}
@@ -1021,9 +1026,95 @@ func (qr *driverRows) Columns() []string {
 func (qr *driverRows) ColumnTypeDatabaseTypeName(index int) string {
 	typeName := qr.coltype[index].parsedType[0]
 	if typeName == "map" || typeName == "array" || typeName == "row" {
-		typeName = qr.coltype[index].typeName
+		return formatTypeName(qr.coltype[index].typeName)
 	}
 	return strings.ToUpper(typeName)
+}
+
+// multiWordTypes are the types whose names contain spaces, which therefore
+// can't be told apart from a ROW field name followed by a type by the space
+// alone.
+var multiWordTypes = map[string]bool{
+	"time with time zone":      true,
+	"timestamp with time zone": true,
+	"interval year to month":   true,
+	"interval day to second":   true,
+}
+
+// formatTypeName uppercases a type name, including the names of any nested
+// types, but not the names of ROW fields, which are identifiers (e.g.
+// row("MyField" integer,y varchar) becomes ROW("MyField" INTEGER,y VARCHAR)).
+func formatTypeName(typeName string) string {
+	open := strings.IndexByte(typeName, '(')
+	if open < 0 || !strings.HasSuffix(typeName, ")") {
+		return strings.ToUpper(typeName)
+	}
+	base := typeName[:open]
+	isRow := strings.EqualFold(base, "row")
+	params := splitTypeParams(typeName[open+1 : len(typeName)-1])
+	for i, param := range params {
+		if isRow {
+			if field, fieldType, ok := cutFieldName(param); ok {
+				params[i] = field + " " + formatTypeName(fieldType)
+				continue
+			}
+		}
+		params[i] = formatTypeName(param)
+	}
+	return strings.ToUpper(base) + "(" + strings.Join(params, ",") + ")"
+}
+
+// splitTypeParams splits a type's parameters at the commas that aren't nested
+// in parentheses or quoted.
+func splitTypeParams(params string) []string {
+	var parts []string
+	depth, start, quoted := 0, 0, false
+	for i := 0; i < len(params); i++ {
+		switch c := params[i]; {
+		case c == '"':
+			quoted = !quoted
+		case quoted:
+		case c == '(':
+			depth++
+		case c == ')':
+			depth--
+		case c == ',' && depth == 0:
+			parts = append(parts, params[start:i])
+			start = i + 1
+		}
+	}
+	return append(parts, params[start:])
+}
+
+// cutFieldName splits a ROW field into its name and type, if it has a name.
+// Quoted names are kept quoted, and can contain escaped ("") quotes.
+func cutFieldName(field string) (name, fieldType string, ok bool) {
+	field = strings.TrimSpace(field)
+	if strings.HasPrefix(field, "\"") {
+		for i := 1; i < len(field); i++ {
+			if field[i] != '"' {
+				continue
+			}
+			if i+1 < len(field) && field[i+1] == '"' {
+				i++
+				continue
+			}
+			return field[:i+1], strings.TrimSpace(field[i+1:]), true
+		}
+		return "", "", false
+	}
+	space := strings.IndexByte(field, ' ')
+	if space < 0 {
+		return "", "", false
+	}
+	baseType := field
+	if open := strings.IndexByte(baseType, '('); open >= 0 {
+		baseType = baseType[:open]
+	}
+	if multiWordTypes[strings.ToLower(baseType)] {
+		return "", "", false
+	}
+	return field[:space], strings.TrimSpace(field[space+1:]), true
 }
 
 func (qr *driverRows) ColumnTypeScanType(index int) reflect.Type {
@@ -1184,7 +1275,7 @@ func (qr *driverRows) fetch() error {
 				// Channel was closed, which means the statement
 				// or rows were closed.
 				err = io.EOF
-			} else if err == context.Canceled {
+			} else if err == context.Canceled || err == context.DeadlineExceeded {
 				qr.Close()
 			}
 			qr.err = err
@@ -1347,29 +1438,28 @@ func getNestedTypes(types []string, signature typeSignature) []string {
 	return types
 }
 
+// getScanType returns a pointer to the Go type that matches the Presto type,
+// so that NULL values can be scanned. Types that aren't listed (e.g. sketches
+// like HyperLogLog, and geospatial types) are converted to strings.
 func getScanType(typeNames []string) (reflect.Type, error) {
-	var v interface{}
 	switch typeNames[0] {
 	case "boolean":
-		v = sql.NullBool{}
-	case "json", "char", "varchar", "varbinary",
-		"date", "time", "time with time zone", "timestamp", "timestamp with time zone",
-		"interval year to month", "interval day to second",
-		"decimal", "ipprefix", "ipaddress", "uuid", "unknown",
-		"map", "array", "row":
-		v = sql.NullString{}
-	case "tinyint", "smallint":
-		v = sql.NullInt32{}
+		return reflect.TypeOf((*bool)(nil)), nil
+	case "tinyint":
+		return reflect.TypeOf((*int8)(nil)), nil
+	case "smallint":
+		return reflect.TypeOf((*int16)(nil)), nil
 	case "integer":
-		v = sql.NullInt32{}
+		return reflect.TypeOf((*int32)(nil)), nil
 	case "bigint":
-		v = sql.NullInt64{}
-	case "real", "double":
-		v = sql.NullFloat64{}
+		return reflect.TypeOf((*int64)(nil)), nil
+	case "real":
+		return reflect.TypeOf((*float32)(nil)), nil
+	case "double":
+		return reflect.TypeOf((*float64)(nil)), nil
 	default:
-		return reflect.TypeOf(new(interface{})).Elem(), nil
+		return reflect.TypeOf((*string)(nil)), nil
 	}
-	return reflect.TypeOf(v), nil
 }
 
 // ConvertValue implements the driver.ValueConverter interface.
@@ -1403,19 +1493,43 @@ func (c *typeConverter) ConvertValue(v interface{}) (driver.Value, error) {
 		}
 		return vv.Float64, err
 	case "map":
+		if v == nil {
+			return nil, nil
+		}
 		vv, err := scanMap(v)
 		if err != nil {
 			return nil, err
 		}
 		return vv, nil
 	case "array", "row":
+		if v == nil {
+			return nil, nil
+		}
 		vv, err := scanSlice(v)
 		if err != nil {
 			return nil, err
 		}
 		return vv, nil
 	default:
-		return v, nil
+		return scanOther(v)
+	}
+}
+
+// scanOther converts values of other types to strings, which Presto sends
+// most of them as. Others (e.g. BingTile, which Presto sends as an object) are
+// converted to JSON, since they aren't valid driver.Value types.
+func scanOther(v interface{}) (driver.Value, error) {
+	switch vv := v.(type) {
+	case nil:
+		return nil, nil
+	case string:
+		return vv, nil
+	default:
+		b, err := json.Marshal(vv)
+		if err != nil {
+			return nil, fmt.Errorf("cannot convert %v (%T) to JSON: %w", v, v, err)
+		}
+		return string(b), nil
 	}
 }
 

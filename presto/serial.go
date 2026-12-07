@@ -96,7 +96,7 @@ func Timestamp(year int,
 
 // Serial converts any supported value to its equivalent string for as a Presto parameter
 // See https://presto.io/docs/current/language/types.html
-func Serial(v interface{}) (string, error) {
+func Serial(v any) (string, error) {
 	switch x := v.(type) {
 	case nil:
 		return "NULL", nil
@@ -176,7 +176,7 @@ func Serial(v interface{}) (string, error) {
 			return "", UnsupportedArgError{"[]<nil>"}
 		}
 
-		slice := make([]interface{}, x.Len())
+		slice := make([]any, x.Len())
 
 		for i := 0; i < x.Len(); i++ {
 			slice[i] = x.Index(i).Interface()
@@ -195,7 +195,7 @@ func Serial(v interface{}) (string, error) {
 	return "", UnsupportedArgError{fmt.Sprintf("%T", v)}
 }
 
-func serialSlice(v []interface{}) (string, error) {
+func serialSlice(v []any) (string, error) {
 	ss := make([]string, len(v))
 
 	for i, x := range v {

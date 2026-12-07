@@ -60,10 +60,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/ioutil"
+	"maps"
 	"math"
 	"net/http"
 	"net/url"
+	"os"
 	"reflect"
 	"sort"
 	"strconv"
@@ -314,7 +315,7 @@ func newConn(dsn string) (*Conn, error) {
 		cert := []byte(query.Get(SSLCertConfig))
 
 		if certPath := query.Get(SSLCertPathConfig); certPath != "" {
-			cert, err = ioutil.ReadFile(certPath)
+			cert, err = os.ReadFile(certPath)
 			if err != nil {
 				return nil, fmt.Errorf("presto: Error loading SSL Cert File: %w", err)
 			}
@@ -457,12 +458,8 @@ func (c *Conn) newRequest(method, url string, body io.Reader, hs http.Header) (*
 		}
 	}
 
-	for k, v := range c.httpHeaders {
-		req.Header[k] = v
-	}
-	for k, v := range hs {
-		req.Header[k] = v
-	}
+	maps.Copy(req.Header, c.httpHeaders)
+	maps.Copy(req.Header, hs)
 
 	if c.auth != nil {
 		pass, _ := c.auth.Password()
@@ -565,7 +562,7 @@ func newErrQueryFailedFromResponse(resp *http.Response) *ErrQueryFailed {
 	const maxBytes = 8 * 1024
 	defer resp.Body.Close()
 	qf := &ErrQueryFailed{StatusCode: resp.StatusCode}
-	b, err := ioutil.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	b, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
 	if err != nil {
 		qf.Reason = err
 		return qf
@@ -1198,7 +1195,7 @@ type queryColumn struct {
 	TypeSignature typeSignature `json:"typeSignature"`
 }
 
-type queryData []interface{}
+type queryData []any
 
 type namedTypeSignature struct {
 	FieldName rowFieldName `json:"fieldName"`
@@ -1286,7 +1283,7 @@ func (qr *driverRows) fetch() error {
 
 func unmarshalArguments(signature *typeSignature) error {
 	for i, argument := range signature.Arguments {
-		var payload interface{}
+		var payload any
 		switch argument.Kind {
 		case KIND_TYPE, KIND_TYPE_SIGNATURE:
 			payload = &(signature.Arguments[i].typeSignature)
@@ -1444,26 +1441,26 @@ func getNestedTypes(types []string, signature typeSignature) []string {
 func getScanType(typeNames []string) (reflect.Type, error) {
 	switch typeNames[0] {
 	case "boolean":
-		return reflect.TypeOf((*bool)(nil)), nil
+		return reflect.TypeFor[*bool](), nil
 	case "tinyint":
-		return reflect.TypeOf((*int8)(nil)), nil
+		return reflect.TypeFor[*int8](), nil
 	case "smallint":
-		return reflect.TypeOf((*int16)(nil)), nil
+		return reflect.TypeFor[*int16](), nil
 	case "integer":
-		return reflect.TypeOf((*int32)(nil)), nil
+		return reflect.TypeFor[*int32](), nil
 	case "bigint":
-		return reflect.TypeOf((*int64)(nil)), nil
+		return reflect.TypeFor[*int64](), nil
 	case "real":
-		return reflect.TypeOf((*float32)(nil)), nil
+		return reflect.TypeFor[*float32](), nil
 	case "double":
-		return reflect.TypeOf((*float64)(nil)), nil
+		return reflect.TypeFor[*float64](), nil
 	default:
-		return reflect.TypeOf((*string)(nil)), nil
+		return reflect.TypeFor[*string](), nil
 	}
 }
 
 // ConvertValue implements the driver.ValueConverter interface.
-func (c *typeConverter) ConvertValue(v interface{}) (driver.Value, error) {
+func (c *typeConverter) ConvertValue(v any) (driver.Value, error) {
 	switch c.parsedType[0] {
 	case "boolean":
 		vv, err := scanNullBool(v)
@@ -1518,7 +1515,7 @@ func (c *typeConverter) ConvertValue(v interface{}) (driver.Value, error) {
 // scanOther converts values of other types to strings, which Presto sends
 // most of them as. Others (e.g. BingTile, which Presto sends as an object) are
 // converted to JSON, since they aren't valid driver.Value types.
-func scanOther(v interface{}) (driver.Value, error) {
+func scanOther(v any) (driver.Value, error) {
 	switch vv := v.(type) {
 	case nil:
 		return nil, nil
@@ -1533,13 +1530,13 @@ func scanOther(v interface{}) (driver.Value, error) {
 	}
 }
 
-func scanMap(v interface{}) (string, error) {
+func scanMap(v any) (string, error) {
 	if v == nil {
 		return "", nil
 	}
 
 	// Trino returns maps as a JSON object
-	if m, ok := v.(map[string]interface{}); ok {
+	if m, ok := v.(map[string]any); ok {
 		b, err := json.Marshal(m)
 		if err != nil {
 			return "", fmt.Errorf("error marshaling map to JSON: %w", err)
@@ -1553,7 +1550,7 @@ func scanMap(v interface{}) (string, error) {
 		return "", fmt.Errorf("cannot convert %v (%T) to map", v, v)
 	}
 
-	var m map[string]interface{}
+	var m map[string]any
 	if err := json.Unmarshal([]byte(str), &m); err != nil {
 		return "", fmt.Errorf("cannot convert %v (%T) to map", v, v)
 	}
@@ -1561,13 +1558,13 @@ func scanMap(v interface{}) (string, error) {
 	return str, nil
 }
 
-func scanSlice(v interface{}) (string, error) {
+func scanSlice(v any) (string, error) {
 	if v == nil {
 		return "", nil
 	}
 
 	// Trino returns maps as a JSON array
-	if a, ok := v.([]interface{}); ok {
+	if a, ok := v.([]any); ok {
 		b, err := json.Marshal(a)
 		if err != nil {
 			return "", fmt.Errorf("error marshaling array to JSON: %w", err)
@@ -1581,7 +1578,7 @@ func scanSlice(v interface{}) (string, error) {
 		return "", fmt.Errorf("cannot convert %v (%T) to slice", v, v)
 	}
 
-	var a []interface{}
+	var a []any
 	if err := json.Unmarshal([]byte(str), &a); err != nil {
 		return "", fmt.Errorf("cannot convert %v (%T) to slice", v, v)
 	}
@@ -1589,7 +1586,7 @@ func scanSlice(v interface{}) (string, error) {
 	return str, nil
 }
 
-func scanNullBool(v interface{}) (sql.NullBool, error) {
+func scanNullBool(v any) (sql.NullBool, error) {
 	if v == nil {
 		return sql.NullBool{}, nil
 	}
@@ -1601,7 +1598,7 @@ func scanNullBool(v interface{}) (sql.NullBool, error) {
 	return sql.NullBool{Valid: true, Bool: vv}, nil
 }
 
-func scanNullString(v interface{}) (sql.NullString, error) {
+func scanNullString(v any) (sql.NullString, error) {
 	if v == nil {
 		return sql.NullString{}, nil
 	}
@@ -1613,7 +1610,7 @@ func scanNullString(v interface{}) (sql.NullString, error) {
 	return sql.NullString{Valid: true, String: vv}, nil
 }
 
-func scanNullInt64(v interface{}) (sql.NullInt64, error) {
+func scanNullInt64(v any) (sql.NullInt64, error) {
 	if v == nil {
 		return sql.NullInt64{}, nil
 	}
@@ -1630,7 +1627,7 @@ func scanNullInt64(v interface{}) (sql.NullInt64, error) {
 	return sql.NullInt64{Valid: true, Int64: vv}, nil
 }
 
-func scanNullFloat64(v interface{}) (sql.NullFloat64, error) {
+func scanNullFloat64(v any) (sql.NullFloat64, error) {
 	if v == nil {
 		return sql.NullFloat64{}, nil
 	}

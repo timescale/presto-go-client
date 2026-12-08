@@ -480,7 +480,7 @@ func (c *Conn) roundTrip(req *http.Request) (*http.Response, error) {
 	for {
 		select {
 		case <-ctx.Done():
-			return nil, ctx.Err()
+			return nil, &ErrQueryFailed{Reason: ctx.Err()}
 		case <-timer.C:
 			// The context cancels the request when it's done, so the client's
 			// timeout only applies if the context has no deadline. Otherwise,
@@ -493,8 +493,8 @@ func (c *Conn) roundTrip(req *http.Request) (*http.Response, error) {
 			}
 			resp, err := client.Do(req)
 			if err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return nil, ctxErr
+				if ctxErr := contextErr(ctx, err); ctxErr != nil {
+					err = ctxErr
 				}
 				return nil, &ErrQueryFailed{Reason: err}
 			}
@@ -548,6 +548,17 @@ func (c *Conn) roundTrip(req *http.Request) (*http.Response, error) {
 			}
 		}
 	}
+}
+
+// contextErr returns the context's error if it caused err (by canceling a
+// request, or interrupting the reading of a response), or nil otherwise. It's
+// used instead of err, which includes the request's URL (and therefore the
+// query's ID), so that the error doesn't depend on when it happened.
+func contextErr(ctx context.Context, err error) error {
+	if ctxErr := ctx.Err(); ctxErr != nil && errors.Is(err, ctxErr) {
+		return ctxErr
+	}
+	return nil
 }
 
 // ErrQueryFailed indicates that a query to Presto failed.
@@ -843,6 +854,9 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 	d.UseNumber()
 	err = d.Decode(&sr)
 	if err != nil {
+		if ctxErr := contextErr(ctx, err); ctxErr != nil {
+			return nil, &ErrQueryFailed{Reason: ctxErr}
+		}
 		return nil, fmt.Errorf("presto: %w", err)
 	}
 
@@ -868,10 +882,6 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 				}
 				resp, err := st.conn.roundTrip(req)
 				if err != nil {
-					if ctxErr := ctx.Err(); ctxErr != nil {
-						st.errors <- ctxErr
-						return
-					}
 					st.errors <- err
 					return
 				}
@@ -901,6 +911,10 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 				err = d.Decode(&qresp)
 				if err != nil {
 					resp.Body.Close()
+					if ctxErr := contextErr(ctx, err); ctxErr != nil {
+						st.errors <- &ErrQueryFailed{Reason: ctxErr}
+						return
+					}
 					st.errors <- fmt.Errorf("presto: %w", err)
 					return
 				}
@@ -1281,7 +1295,7 @@ func (qr *driverRows) fetch() error {
 				// Channel was closed, which means the statement
 				// or rows were closed.
 				err = io.EOF
-			} else if err == context.Canceled || err == context.DeadlineExceeded {
+			} else if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				qr.Close()
 			}
 			qr.err = err

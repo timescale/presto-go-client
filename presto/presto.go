@@ -779,8 +779,11 @@ func (st *driverStmt) QueryContext(ctx context.Context, args []driver.NamedValue
 func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmtResponse, error) {
 	query := st.query
 	hs := make(http.Header)
-	// Ensure the server returns timestamps preserving their precision, without truncating them to timestamp(3).
-	hs.Add("X-Presto-Client-Capabilities", "PARAMETRIC_DATETIME")
+	// Ensure the server returns timestamps preserving their precision, without
+	// truncating them to timestamp(3), and that Trino returns NUMBER and
+	// VARIANT values, rather than converting them to VARCHAR and JSON values.
+	// Presto ignores the capabilities it doesn't have.
+	hs.Add("X-Presto-Client-Capabilities", "PARAMETRIC_DATETIME,NUMBER,VARIANT")
 
 	if len(args) > 0 {
 		var ss []string
@@ -1051,6 +1054,8 @@ var multiWordTypes = map[string]bool{
 // formatTypeName uppercases a type name, including the names of any nested
 // types, but not the names of ROW fields, which are identifiers (e.g.
 // row("MyField" integer,y varchar) becomes ROW("MyField" INTEGER,y VARCHAR)).
+// It keeps the spaces after the commas between parameters, which Trino includes
+// and Presto doesn't.
 func formatTypeName(typeName string) string {
 	open := strings.IndexByte(typeName, '(')
 	if open < 0 || !strings.HasSuffix(typeName, ")") {
@@ -1060,13 +1065,15 @@ func formatTypeName(typeName string) string {
 	isRow := strings.EqualFold(base, "row")
 	params := splitTypeParams(typeName[open+1 : len(typeName)-1])
 	for i, param := range params {
+		trimmed := strings.TrimLeft(param, " ")
+		space := param[:len(param)-len(trimmed)]
 		if isRow {
-			if field, fieldType, ok := cutFieldName(param); ok {
-				params[i] = field + " " + formatTypeName(fieldType)
+			if field, fieldType, ok := cutFieldName(trimmed); ok {
+				params[i] = space + field + " " + formatTypeName(fieldType)
 				continue
 			}
 		}
-		params[i] = formatTypeName(param)
+		params[i] = space + formatTypeName(trimmed)
 	}
 	return strings.ToUpper(base) + "(" + strings.Join(params, ",") + ")"
 }
@@ -1116,6 +1123,11 @@ func cutFieldName(field string) (name, fieldType string, ok bool) {
 	}
 	baseType := field
 	if open := strings.IndexByte(baseType, '('); open >= 0 {
+		// The field's type has parameters, which can contain spaces (e.g.
+		// row(a bigint)), before the first space, so it has no name.
+		if open < space {
+			return "", "", false
+		}
 		baseType = baseType[:open]
 	}
 	if multiWordTypes[strings.ToLower(baseType)] {
@@ -1481,7 +1493,7 @@ func (c *typeConverter) ConvertValue(v any) (driver.Value, error) {
 	case "json", "char", "varchar", "varbinary",
 		"date", "time", "time with time zone", "timestamp", "timestamp with time zone",
 		"interval year to month", "interval day to second",
-		"decimal", "ipprefix", "ipaddress", "uuid", "unknown":
+		"decimal", "number", "ipprefix", "ipaddress", "uuid", "unknown":
 		vv, err := scanNullString(v)
 		if !vv.Valid {
 			return nil, err
@@ -1517,6 +1529,8 @@ func (c *typeConverter) ConvertValue(v any) (driver.Value, error) {
 			return nil, err
 		}
 		return vv, nil
+	case "variant":
+		return scanVariant(v)
 	default:
 		return scanOther(v)
 	}
@@ -1538,6 +1552,20 @@ func scanOther(v any) (driver.Value, error) {
 		}
 		return string(b), nil
 	}
+}
+
+// scanVariant converts Trino's VARIANT values, which it sends as JSON values,
+// to JSON. Strings are converted too, unlike in scanOther, so that they can be
+// told apart from other values.
+func scanVariant(v any) (driver.Value, error) {
+	if v == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("cannot convert %v (%T) to JSON: %w", v, v, err)
+	}
+	return string(b), nil
 }
 
 func scanMap(v any) (string, error) {

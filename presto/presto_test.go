@@ -16,6 +16,10 @@ func TestFormatTypeName(t *testing.T) {
 		{"row(timestamp with time zone,interval day to second)", "ROW(TIMESTAMP WITH TIME ZONE,INTERVAL DAY TO SECOND)"},
 		{"row(ts timestamp with time zone,i interval year to month)", "ROW(ts TIMESTAMP WITH TIME ZONE,i INTERVAL YEAR TO MONTH)"},
 		{"array(row(Inner row(Deep bigint),x map(integer,array(boolean))))", "ARRAY(ROW(Inner ROW(Deep BIGINT),x MAP(INTEGER,ARRAY(BOOLEAN))))"},
+		{"map(varchar(3), decimal(10, 2))", "MAP(VARCHAR(3), DECIMAL(10, 2))"},
+		{`row(x varchar, "y, z" integer, row(a bigint, b boolean))`, `ROW(x VARCHAR, "y, z" INTEGER, ROW(a BIGINT, b BOOLEAN))`},
+		{"row(row(a bigint),decimal(10, 2))", "ROW(ROW(a BIGINT),DECIMAL(10, 2))"},
+		{"row(timestamp(3) with time zone,ts timestamp(3) with time zone)", "ROW(TIMESTAMP(3) WITH TIME ZONE,ts TIMESTAMP(3) WITH TIME ZONE)"},
 	} {
 		t.Run(tc.typeName, func(t *testing.T) {
 			if got := formatTypeName(tc.typeName); got != tc.want {

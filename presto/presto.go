@@ -82,7 +82,8 @@ func init() {
 }
 
 var (
-	// DefaultQueryTimeout is the default timeout for queries executed without a context.
+	// DefaultQueryTimeout is the timeout for each request of a query whose
+	// context has no deadline.
 	DefaultQueryTimeout = 60 * time.Second
 
 	// DefaultCancelQueryTimeout is the timeout for the request to cancel queries in Presto.
@@ -445,8 +446,8 @@ func (c *Conn) Close() error {
 	return nil
 }
 
-func (c *Conn) newRequest(method, url string, body io.Reader, hs http.Header) (*http.Request, error) {
-	req, err := http.NewRequest(method, url, body)
+func (c *Conn) newRequest(ctx context.Context, method, url string, body io.Reader, hs http.Header) (*http.Request, error) {
+	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {
 		return nil, fmt.Errorf("presto: %w", err)
 	}
@@ -468,7 +469,10 @@ func (c *Conn) newRequest(method, url string, body io.Reader, hs http.Header) (*
 	return req, nil
 }
 
-func (c *Conn) roundTrip(ctx context.Context, req *http.Request) (*http.Response, error) {
+// roundTrip sends the request, retrying it while the server is unavailable,
+// until the request's context is done.
+func (c *Conn) roundTrip(req *http.Request) (*http.Response, error) {
+	ctx := req.Context()
 	delay := 100 * time.Millisecond
 	const maxDelayBetweenRequests = float64(15 * time.Second)
 	timer := time.NewTimer(0)
@@ -478,15 +482,20 @@ func (c *Conn) roundTrip(ctx context.Context, req *http.Request) (*http.Response
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case <-timer.C:
-			timeout := DefaultQueryTimeout
-			if deadline, ok := ctx.Deadline(); ok {
-				timeout = time.Until(deadline)
-			}
+			// The context cancels the request when it's done, so the client's
+			// timeout only applies if the context has no deadline. Otherwise,
+			// the timeout could expire before the context did, and return a
+			// different error.
 			client := c.httpClient
-			client.Timeout = timeout
-			req.Cancel = ctx.Done()
+			client.Timeout = 0
+			if _, ok := ctx.Deadline(); !ok {
+				client.Timeout = DefaultQueryTimeout
+			}
 			resp, err := client.Do(req)
 			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
 				return nil, &ErrQueryFailed{Reason: err}
 			}
 			switch resp.StatusCode {
@@ -818,12 +827,12 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 		}
 	}
 
-	req, err := st.conn.newRequest("POST", st.conn.baseURL+"/v1/statement", strings.NewReader(query), hs)
+	req, err := st.conn.newRequest(ctx, "POST", st.conn.baseURL+"/v1/statement", strings.NewReader(query), hs)
 	if err != nil {
 		return nil, err
 	}
 
-	resp, err := st.conn.roundTrip(ctx, req)
+	resp, err := st.conn.roundTrip(req)
 	if err != nil {
 		return nil, err
 	}
@@ -852,12 +861,12 @@ func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmt
 				}
 				hs := make(http.Header)
 				hs.Add(prestoUserHeader, st.user)
-				req, err := st.conn.newRequest("GET", nextURI, nil, hs)
+				req, err := st.conn.newRequest(ctx, "GET", nextURI, nil, hs)
 				if err != nil {
 					st.errors <- err
 					return
 				}
-				resp, err := st.conn.roundTrip(ctx, req)
+				resp, err := st.conn.roundTrip(req)
 				if err != nil {
 					if ctxErr := ctx.Err(); ctxErr != nil {
 						st.errors <- ctxErr
@@ -987,13 +996,13 @@ func (qr *driverRows) Close() error {
 	if qr.stmt.user != "" {
 		hs.Add(prestoUserHeader, qr.stmt.user)
 	}
-	req, err := qr.stmt.conn.newRequest("DELETE", qr.stmt.conn.baseURL+"/v1/query/"+url.PathEscape(qr.queryID), nil, hs)
+	ctx, cancel := context.WithTimeout(context.Background(), DefaultCancelQueryTimeout)
+	defer cancel()
+	req, err := qr.stmt.conn.newRequest(ctx, "DELETE", qr.stmt.conn.baseURL+"/v1/query/"+url.PathEscape(qr.queryID), nil, hs)
 	if err != nil {
 		return err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), DefaultCancelQueryTimeout)
-	defer cancel()
-	resp, err := qr.stmt.conn.roundTrip(ctx, req)
+	resp, err := qr.stmt.conn.roundTrip(req)
 	if err != nil {
 		qferr, ok := err.(*ErrQueryFailed)
 		if ok && qferr.StatusCode == http.StatusNoContent {

@@ -82,10 +82,6 @@ func init() {
 }
 
 var (
-	// DefaultQueryTimeout is the timeout for each request of a query whose
-	// context has no deadline.
-	DefaultQueryTimeout = 60 * time.Second
-
 	// DefaultCancelQueryTimeout is the timeout for the request to cancel queries in Presto.
 	DefaultCancelQueryTimeout = 30 * time.Second
 
@@ -482,16 +478,7 @@ func (c *Conn) roundTrip(req *http.Request) (*http.Response, error) {
 		case <-ctx.Done():
 			return nil, &ErrQueryFailed{Reason: ctx.Err()}
 		case <-timer.C:
-			// The context cancels the request when it's done, so the client's
-			// timeout only applies if the context has no deadline. Otherwise,
-			// the timeout could expire before the context did, and return a
-			// different error.
-			client := c.httpClient
-			client.Timeout = 0
-			if _, ok := ctx.Deadline(); !ok {
-				client.Timeout = DefaultQueryTimeout
-			}
-			resp, err := client.Do(req)
+			resp, err := c.httpClient.Do(req)
 			if err != nil {
 				if ctxErr := contextErr(ctx, err); ctxErr != nil {
 					err = ctxErr

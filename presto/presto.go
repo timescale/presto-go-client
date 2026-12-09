@@ -779,8 +779,11 @@ func (st *driverStmt) QueryContext(ctx context.Context, args []driver.NamedValue
 func (st *driverStmt) exec(ctx context.Context, args []driver.NamedValue) (*stmtResponse, error) {
 	query := st.query
 	hs := make(http.Header)
-	// Ensure the server returns timestamps preserving their precision, without truncating them to timestamp(3).
-	hs.Add("X-Presto-Client-Capabilities", "PARAMETRIC_DATETIME")
+	// Ensure the server returns timestamps preserving their precision, without
+	// truncating them to timestamp(3), and that Trino returns NUMBER and
+	// VARIANT values, rather than converting them to VARCHAR and JSON values.
+	// Presto ignores the capabilities it doesn't have.
+	hs.Add("X-Presto-Client-Capabilities", "PARAMETRIC_DATETIME,NUMBER,VARIANT")
 
 	if len(args) > 0 {
 		var ss []string
@@ -1033,95 +1036,9 @@ func (qr *driverRows) Columns() []string {
 func (qr *driverRows) ColumnTypeDatabaseTypeName(index int) string {
 	typeName := qr.coltype[index].parsedType[0]
 	if typeName == "map" || typeName == "array" || typeName == "row" {
-		return formatTypeName(qr.coltype[index].typeName)
+		typeName = qr.coltype[index].typeName
 	}
 	return strings.ToUpper(typeName)
-}
-
-// multiWordTypes are the types whose names contain spaces, which therefore
-// can't be told apart from a ROW field name followed by a type by the space
-// alone.
-var multiWordTypes = map[string]bool{
-	"time with time zone":      true,
-	"timestamp with time zone": true,
-	"interval year to month":   true,
-	"interval day to second":   true,
-}
-
-// formatTypeName uppercases a type name, including the names of any nested
-// types, but not the names of ROW fields, which are identifiers (e.g.
-// row("MyField" integer,y varchar) becomes ROW("MyField" INTEGER,y VARCHAR)).
-func formatTypeName(typeName string) string {
-	open := strings.IndexByte(typeName, '(')
-	if open < 0 || !strings.HasSuffix(typeName, ")") {
-		return strings.ToUpper(typeName)
-	}
-	base := typeName[:open]
-	isRow := strings.EqualFold(base, "row")
-	params := splitTypeParams(typeName[open+1 : len(typeName)-1])
-	for i, param := range params {
-		if isRow {
-			if field, fieldType, ok := cutFieldName(param); ok {
-				params[i] = field + " " + formatTypeName(fieldType)
-				continue
-			}
-		}
-		params[i] = formatTypeName(param)
-	}
-	return strings.ToUpper(base) + "(" + strings.Join(params, ",") + ")"
-}
-
-// splitTypeParams splits a type's parameters at the commas that aren't nested
-// in parentheses or quoted.
-func splitTypeParams(params string) []string {
-	var parts []string
-	depth, start, quoted := 0, 0, false
-	for i := 0; i < len(params); i++ {
-		switch c := params[i]; {
-		case c == '"':
-			quoted = !quoted
-		case quoted:
-		case c == '(':
-			depth++
-		case c == ')':
-			depth--
-		case c == ',' && depth == 0:
-			parts = append(parts, params[start:i])
-			start = i + 1
-		}
-	}
-	return append(parts, params[start:])
-}
-
-// cutFieldName splits a ROW field into its name and type, if it has a name.
-// Quoted names are kept quoted, and can contain escaped ("") quotes.
-func cutFieldName(field string) (name, fieldType string, ok bool) {
-	field = strings.TrimSpace(field)
-	if strings.HasPrefix(field, "\"") {
-		for i := 1; i < len(field); i++ {
-			if field[i] != '"' {
-				continue
-			}
-			if i+1 < len(field) && field[i+1] == '"' {
-				i++
-				continue
-			}
-			return field[:i+1], strings.TrimSpace(field[i+1:]), true
-		}
-		return "", "", false
-	}
-	space := strings.IndexByte(field, ' ')
-	if space < 0 {
-		return "", "", false
-	}
-	baseType := field
-	if open := strings.IndexByte(baseType, '('); open >= 0 {
-		baseType = baseType[:open]
-	}
-	if multiWordTypes[strings.ToLower(baseType)] {
-		return "", "", false
-	}
-	return field[:space], strings.TrimSpace(field[space+1:]), true
 }
 
 func (qr *driverRows) ColumnTypeScanType(index int) reflect.Type {
@@ -1481,7 +1398,7 @@ func (c *typeConverter) ConvertValue(v any) (driver.Value, error) {
 	case "json", "char", "varchar", "varbinary",
 		"date", "time", "time with time zone", "timestamp", "timestamp with time zone",
 		"interval year to month", "interval day to second",
-		"decimal", "ipprefix", "ipaddress", "uuid", "unknown":
+		"decimal", "number", "ipprefix", "ipaddress", "uuid", "unknown":
 		vv, err := scanNullString(v)
 		if !vv.Valid {
 			return nil, err
@@ -1517,6 +1434,8 @@ func (c *typeConverter) ConvertValue(v any) (driver.Value, error) {
 			return nil, err
 		}
 		return vv, nil
+	case "variant":
+		return scanVariant(v)
 	default:
 		return scanOther(v)
 	}
@@ -1538,6 +1457,20 @@ func scanOther(v any) (driver.Value, error) {
 		}
 		return string(b), nil
 	}
+}
+
+// scanVariant converts Trino's VARIANT values, which it sends as JSON values,
+// to JSON. Strings are converted too, unlike in scanOther, so that they can be
+// told apart from other values.
+func scanVariant(v any) (driver.Value, error) {
+	if v == nil {
+		return nil, nil
+	}
+	b, err := json.Marshal(v)
+	if err != nil {
+		return nil, fmt.Errorf("cannot convert %v (%T) to JSON: %w", v, v, err)
+	}
+	return string(b), nil
 }
 
 func scanMap(v any) (string, error) {
